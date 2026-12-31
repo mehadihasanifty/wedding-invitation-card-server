@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { randomBytes } from 'node:crypto';
 import { MongoClient, ObjectId } from 'mongodb';
 import cors from 'cors';
 import { betterAuth } from 'better-auth';
@@ -9,6 +10,11 @@ import { z } from 'zod';
 
 
 const templateIdSchema = z.enum(['royal-burgundy', 'ivory-vow', 'rose-garden', 'heritage-arch', 'sage-form', 'midnight-foil']);
+const invitationSlugSchema = z.string().regex(/^[a-f0-9]{32}$/);
+
+function createInvitationSlug() {
+  return randomBytes(16).toString('hex');
+}
 
 function validDateOnly(value) {
   if (value === '') return true;
@@ -265,6 +271,15 @@ async function start() {
 
     const invitations = db.collection('invitations');
 
+    await invitations.createIndex(
+      { slug: 1 },
+      {
+        name: 'unique_invitation_slug',
+        unique: true,
+        partialFilterExpression: { slug: { $type: 'string' } },
+      },
+    );
+
     app.post('/api/invitations', requireSession, async (req, res) => {
       const parsed = invitationPayloadSchema.safeParse(req.body);
       if (!parsed.success) return sendInvitationError(res, parsed.error);
@@ -276,6 +291,8 @@ async function start() {
           templateId: parsed.data.templateId,
           title: invitationTitle(parsed.data.title, parsed.data.invitationData),
           status: 'DRAFT',
+          slug: null,
+          publishedAt: null,
           invitationData: parsed.data.invitationData,
           createdAt: now,
           updatedAt: now,
@@ -317,15 +334,129 @@ async function start() {
         const ownerFilter = { _id: id, userId: req.authenticatedUserId };
         const current = await invitations.findOne(ownerFilter);
         if (!current) return res.status(404).json({ success: false, message: 'Invitation not found.' });
-        if (current.status !== 'DRAFT') return res.status(409).json({ success: false, message: 'Only drafts can be updated.' });
+        if (current.status !== 'DRAFT' && current.status !== 'PUBLISHED') {
+          return res.status(409).json({ success: false, message: 'This invitation cannot be edited in its current state.' });
+        }
         const result = await invitations.updateOne(
-          { ...ownerFilter, status: 'DRAFT' },
+          ownerFilter,
           { $set: { ...parsed.data, updatedAt: new Date() } },
         );
         if (result.matchedCount !== 1) return res.status(404).json({ success: false, message: 'Invitation not found.' });
         const updated = await invitations.findOne(ownerFilter);
         if (!updated) return res.status(404).json({ success: false, message: 'Invitation not found.' });
         return res.json({ success: true, invitation: serializeInvitation(updated) });
+      } catch (error) {
+        return sendInvitationError(res, error);
+      }
+    });
+
+    app.post('/api/invitations/:id/publish', requireSession, async (req, res) => {
+      const id = invitationIdFromParam(req.params.id);
+      if (!id) return res.status(400).json({ success: false, message: 'Invalid invitation ID.' });
+
+      try {
+        const ownerFilter = { _id: id, userId: req.authenticatedUserId };
+        const current = await invitations.findOne(ownerFilter);
+        if (!current) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+        if (current.status !== 'DRAFT') {
+          return res.status(409).json({ success: false, message: 'Only drafts can be published.' });
+        }
+
+        const data = current.invitationData ?? {};
+        const names = data.localizedNames;
+        const isReady = [
+          names?.en?.bride,
+          names?.en?.groom,
+          names?.bn?.bride,
+          names?.bn?.groom,
+          data.date,
+          data.venue,
+        ].every((value) => typeof value === 'string' && value.trim().length > 0);
+        if (!isReady) {
+          return res.status(400).json({
+            success: false,
+            message: 'Add both names in English and Bengali, a wedding date, and a venue before publishing.',
+          });
+        }
+
+        const readinessFilter = {
+          ...ownerFilter,
+          status: 'DRAFT',
+          updatedAt: current.updatedAt,
+        };
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const slug = createInvitationSlug();
+          const now = new Date();
+          try {
+            const result = await invitations.updateOne(readinessFilter, {
+              $set: { status: 'PUBLISHED', slug, publishedAt: now, updatedAt: now },
+            });
+            if (result.matchedCount !== 1) {
+              const latest = await invitations.findOne(ownerFilter, { projection: { status: 1 } });
+              if (!latest) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+              return res.status(409).json({ success: false, message: 'The invitation changed. Reload it before publishing.' });
+            }
+            const published = await invitations.findOne(ownerFilter);
+            if (!published) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+            return res.json({ success: true, invitation: serializeInvitation(published) });
+          } catch (error) {
+            const slugCollision = error?.code === 11000 && error?.keyPattern?.slug;
+            if (!slugCollision) throw error;
+          }
+        }
+        return res.status(503).json({ success: false, message: 'A public link could not be created. Please try again.' });
+      } catch (error) {
+        return sendInvitationError(res, error);
+      }
+    });
+
+    app.post('/api/invitations/:id/unpublish', requireSession, async (req, res) => {
+      const id = invitationIdFromParam(req.params.id);
+      if (!id) return res.status(400).json({ success: false, message: 'Invalid invitation ID.' });
+      try {
+        const ownerFilter = { _id: id, userId: req.authenticatedUserId };
+        const current = await invitations.findOne(ownerFilter);
+        if (!current) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+        if (current.status !== 'PUBLISHED') {
+          return res.status(409).json({ success: false, message: 'Only published invitations can be unpublished.' });
+        }
+        const result = await invitations.updateOne(
+          { ...ownerFilter, status: 'PUBLISHED' },
+          { $set: { status: 'DRAFT', publishedAt: null, updatedAt: new Date() } },
+        );
+        if (result.matchedCount !== 1) {
+          return res.status(409).json({ success: false, message: 'The invitation state changed. Reload it and try again.' });
+        }
+        const unpublished = await invitations.findOne(ownerFilter);
+        if (!unpublished) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+        return res.json({ success: true, invitation: serializeInvitation(unpublished) });
+      } catch (error) {
+        return sendInvitationError(res, error);
+      }
+    });
+
+    app.get('/api/public/invitations/:slug', async (req, res) => {
+      const parsedSlug = invitationSlugSchema.safeParse(req.params.slug);
+      res.set('Cache-Control', 'no-store');
+      if (!parsedSlug.success) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+      try {
+        const invitation = await invitations.findOne(
+          { slug: parsedSlug.data, status: 'PUBLISHED' },
+          { projection: { _id: 1, templateId: 1, title: 1, status: 1, slug: 1, publishedAt: 1, invitationData: 1 } },
+        );
+        if (!invitation) return res.status(404).json({ success: false, message: 'Invitation not found.' });
+        return res.json({
+          success: true,
+          invitation: {
+            id: invitation._id.toHexString(),
+            templateId: invitation.templateId,
+            title: invitation.title,
+            status: invitation.status,
+            slug: invitation.slug,
+            publishedAt: invitation.publishedAt,
+            invitationData: invitation.invitationData,
+          },
+        });
       } catch (error) {
         return sendInvitationError(res, error);
       }
