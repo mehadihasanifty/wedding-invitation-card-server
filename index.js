@@ -17,11 +17,25 @@ function validDateOnly(value) {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-const invitationDataSchema = z.object({
+const localizedNameFieldsSchema = z.object({
   bride: z.string().trim().max(120),
   groom: z.string().trim().max(120),
   brideParents: z.string().trim().max(240),
   groomParents: z.string().trim().max(240),
+}).strict();
+
+const localizedNamesSchema = z.object({
+  en: localizedNameFieldsSchema,
+  bn: localizedNameFieldsSchema,
+}).strict();
+
+const invitationDataSchema = z.object({
+  // Legacy single-language aliases remain accepted for existing clients and drafts.
+  bride: z.string().trim().max(120),
+  groom: z.string().trim().max(120),
+  brideParents: z.string().trim().max(240),
+  groomParents: z.string().trim().max(240),
+  localizedNames: localizedNamesSchema.optional(),
   date: z.string().trim().max(10).refine(validDateOnly, 'Use a valid YYYY-MM-DD date.'),
   time: z.string().trim().max(5).refine((value) => value === '' || /^([01]\d|2[0-3]):[0-5]\d$/.test(value), 'Use a valid HH:mm time.'),
   venue: z.string().trim().max(160),
@@ -40,7 +54,6 @@ const invitationDataSchema = z.object({
   }).strict(),
   language: z.enum(['en', 'bn']),
 }).strict();
-
 const invitationPayloadSchema = z.object({
   templateId: templateIdSchema,
   title: z.string().trim().min(1).max(160).optional(),
